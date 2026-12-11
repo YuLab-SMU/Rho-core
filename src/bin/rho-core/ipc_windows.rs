@@ -6,20 +6,22 @@
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use rho_core::os;
 
@@ -45,30 +47,45 @@ pub struct IpcStream {
     write_timeout: Option<Duration>,
 }
 
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
+
 impl IpcStream {
-    /// Connects to the host's pipe, waiting up to one default timeout.
+    /// Connects to the host's pipe, waiting up to `CONNECT_WAIT` when busy.
     pub fn connect(path: &Path) -> io::Result<Self> {
         let wide = os::to_wide(&path.as_os_str().to_string_lossy());
-        // SAFETY: a NUL-terminated wide path.
-        let handle = unsafe {
-            windows_sys::Win32::Storage::FileSystem::CreateFileW(
-                wide.as_ptr(),
-                0xC0000000u32, // GENERIC_READ | GENERIC_WRITE
-                0,
-                std::ptr::null(),
-                windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
-                0,
-                std::ptr::null_mut() as *mut _,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(io::Error::last_os_error());
+        let deadline = Instant::now() + CONNECT_WAIT;
+        loop {
+            // SAFETY: a NUL-terminated wide path.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    0xC0000000u32, // GENERIC_READ | GENERIC_WRITE
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                // SAFETY: taking ownership of the handle CreateFileW returned.
+                return Ok(Self {
+                    handle: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) },
+                    write_timeout: None,
+                });
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let wait_ms = remaining.as_millis().min(250).max(1) as u32;
+                    // SAFETY: a NUL-terminated wide pipe name.
+                    let _ = unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+                    continue;
+                }
+            }
+            return Err(error);
         }
-        // SAFETY: taking ownership of the handle CreateFileW returned.
-        Ok(Self {
-            handle: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) },
-            write_timeout: None,
-        })
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -143,123 +160,136 @@ impl Write for &IpcStream {
     }
 }
 
-/// A listening named pipe. `accept` creates one instance and waits for a
-/// client, with a deadline so the host can shut down.
+/// A listening named pipe. `bind` opens the first pipe instance before the
+/// host prints its ready line, and `accept` always creates the replacement
+/// server instance before closing a timed-out handle or handing off a
+/// connected stream so the pipe never drops to zero listening instances.
 pub struct IpcListener {
     path: PathBuf,
-    first: bool,
+    next: Option<OwnedHandle>,
+}
+
+fn create_instance(path: &Path, first: bool) -> io::Result<OwnedHandle> {
+    let wide = os::to_wide(&path.as_os_str().to_string_lossy());
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    // SAFETY: a NUL-terminated wide name and valid mode constants.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            64 << 10,
+            64 << 10,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let error = io::Error::last_os_error();
+        if first && error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a pipe server with this name already exists",
+            ));
+        }
+        return Err(error);
+    }
+    // SAFETY: taking ownership of the handle CreateNamedPipeW returned.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
 }
 
 impl IpcListener {
-    /// Removes a stale pipe name if present (named pipes vanish with their
-    /// server; nothing to clean) and prepares the listener.
+    /// Creates the first server pipe instance so clients arriving immediately
+    /// after the host's `ready` line find an open pipe in the kernel.
     pub fn bind(path: &Path) -> io::Result<Self> {
-        // Named pipes need no filesystem cleanup; a stale name means a server
-        // is still alive, which the state-dir lock already prevents.
-        let _ = path.metadata();
+        // Named pipes need no filesystem cleanup; `FILE_FLAG_FIRST_PIPE_INSTANCE`
+        // refuses a duplicate server if another host holds this pipe name.
+        let first = create_instance(path, true)?;
         Ok(Self {
             path: path.to_path_buf(),
-            first: true,
+            next: Some(first),
         })
     }
 
     /// Accepts one client, waiting up to `timeout` for the connection.
-    /// Returns `Ok(None)` on timeout.
+    /// Returns `Ok(None)` on timeout while keeping a live server instance open.
     pub fn accept(&mut self, timeout: Duration) -> io::Result<Option<IpcStream>> {
-        let wide = os::to_wide(&self.path.as_os_str().to_string_lossy());
-        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        if self.first {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
-        // SAFETY: a NUL-terminated wide name and valid mode constants.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide.as_ptr(),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                64 << 10,
-                64 << 10,
-                0,
-                std::ptr::null_mut(),
-            )
+        let current = match self.next.take() {
+            Some(handle) => handle,
+            None => match create_instance(&self.path, false) {
+                Ok(handle) => handle,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => return Ok(None),
+                Err(e) => return Err(e),
+            },
         };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let raw = current.as_raw_handle() as HANDLE;
+        // SAFETY: default security attributes and unnamed manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event == INVALID_HANDLE_VALUE || event.is_null() {
             let error = io::Error::last_os_error();
-            if self.first && error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a pipe server with this name already exists",
-                ));
-            }
-            if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
-                return Ok(None);
-            }
+            self.next = Some(current);
             return Err(error);
         }
-        self.first = false;
-        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-        if event == INVALID_HANDLE_VALUE || event.is_null() {
-            // SAFETY: a handle CreateNamedPipeW returned.
-            unsafe { CloseHandle(handle) };
-            return Err(io::Error::last_os_error());
-        }
-        #[repr(C)]
-        struct Overlapped {
-            internal: usize,
-            internal_high: usize,
-            offset: u32,
-            offset_high: u32,
-            event: HANDLE,
-        }
-        let mut overlapped = Overlapped {
-            internal: 0,
-            internal_high: 0,
-            offset: 0,
-            offset_high: 0,
-            event,
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
         };
-        // SAFETY: a valid pipe handle and overlapped structure.
-        let started =
-            unsafe { ConnectNamedPipe(handle, (&mut overlapped as *mut Overlapped).cast()) };
-        let connected = if started == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(536) {
-                // ERROR_PIPE_CONNECTED: a client arrived in the gap.
-                true
-            } else if error.raw_os_error() == Some(997) {
-                // ERROR_IO_PENDING: wait for the client or the deadline.
-                // SAFETY: a valid event handle.
-                match unsafe {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(
-                        event,
-                        timeout.as_millis().min(u32::MAX as u128) as u32,
-                    )
-                } {
-                    WAIT_OBJECT_0 => true,
-                    WAIT_TIMEOUT => false,
-                    _ => false,
-                }
-            } else {
-                return Err({
-                    // SAFETY: a handle CreateNamedPipeW returned.
-                    unsafe { CloseHandle(handle) };
-                    io::Error::last_os_error()
-                });
-            }
-        } else {
+        // SAFETY: `raw` is live and `overlapped` stays on the stack until completion or cancellation.
+        let started = unsafe { ConnectNamedPipe(raw, &mut overlapped) };
+        let mut pending_io = false;
+        let mut connected = if started != 0 {
             true
+        } else {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(code) if code == ERROR_PIPE_CONNECTED as i32 => {
+                    // Client connected between CreateNamedPipeW and ConnectNamedPipe.
+                    true
+                }
+                Some(code) if code == ERROR_IO_PENDING as i32 => {
+                    pending_io = true;
+                    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                    // SAFETY: a valid event handle.
+                    unsafe { WaitForSingleObject(event, wait_ms) == WAIT_OBJECT_0 }
+                }
+                _ => {
+                    self.next = create_instance(&self.path, false).ok();
+                    // SAFETY: the event handle returned by CreateEventW above.
+                    unsafe { CloseHandle(event) };
+                    return Err(error);
+                }
+            }
         };
+        if pending_io && !connected {
+            let replacement = create_instance(&self.path, false).ok();
+            // SAFETY: cancel the pending overlapped ConnectNamedPipe and wait for IRP completion
+            // before `overlapped` leaves the stack or `current` closes.
+            unsafe { CancelIo(raw) };
+            let mut transferred = 0u32;
+            if unsafe { GetOverlappedResult(raw, &overlapped, &mut transferred, 1) } != 0 {
+                connected = true;
+                self.next = replacement;
+            } else {
+                // SAFETY: the event handle returned by CreateEventW above.
+                unsafe { CloseHandle(event) };
+                drop(current);
+                self.next = replacement;
+                return Ok(None);
+            }
+        } else if connected {
+            self.next = create_instance(&self.path, false).ok();
+        }
         // SAFETY: the event handle returned by CreateEventW above.
         unsafe { CloseHandle(event) };
         if !connected {
-            // SAFETY: a handle CreateNamedPipeW returned.
-            unsafe { CloseHandle(handle) };
             return Ok(None);
         }
-        // SAFETY: taking ownership of the connected pipe instance.
         Ok(Some(IpcStream {
-            handle: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) },
+            handle: current,
             write_timeout: None,
         }))
     }

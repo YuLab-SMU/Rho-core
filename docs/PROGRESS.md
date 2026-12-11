@@ -1,9 +1,14 @@
 # Rho Core 进度
 
-更新：2026-11-07，时区 `America/New_York`。阶段的含义见[工程方法](ENGINEERING.md#阶段)。
+更新：2026-12-11，时区 `America/New_York`。阶段的含义见[工程方法](ENGINEERING.md#阶段)。
 详细动作、时间与证据在各任务记录里，旧摘要由 Git 保留。
 
 ## 当前重点
+
+2026-12-11（-05:00）：修复 Windows 命名管道宿主在 `ready` 输出后、`accept` 200 ms 空闲轮询切换与连续
+客户端连接时的 `ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_CONNECTED`（原误写为 `536`）竞态：`bind` 在打印
+`ready` 前先创建首个管道实例，轮询超时和连接移交前先预创建下一实例，客户端遇 `ERROR_PIPE_BUSY` 调用
+`WaitNamedPipeW` 有界等待，见 [CORE-20261211-01](work/CORE-20261211-01.md)。
 
 2026-11-07（+08:00）：在 Windows 上按 Git 默认设置（`core.autocrlf=true`）克隆后，编进二进制的
 `docs/ACTIVITY.md` 与 `docs/MANAGED-RUN.md` 以 CRLF 检出，构建出的 Core 契约文本与 CI 的不同。
