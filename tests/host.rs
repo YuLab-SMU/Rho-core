@@ -607,3 +607,309 @@ fn a_full_host_answers_busy_and_a_lost_reply_is_reported_unknown() {
     // SAFETY: signal 0 only checks for existence.
     eventually("the run to end", || !support::process_alive(pid as u32));
 }
+
+#[cfg(unix)]
+#[test]
+fn short_state_dir_keeps_direct_host_sock_path() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let project = dir.path().join("p");
+    let state = dir.path().join("s");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let canonical_state = fs::canonicalize(&state).unwrap();
+    let expected = canonical_state.join("host.sock");
+    assert!(
+        expected.as_os_str().as_encoded_bytes().len() <= 103,
+        "fixture path must stay within direct Unix socket limit: {}",
+        expected.display()
+    );
+
+    let mut child = Command::new(BIN)
+        .args(["serve", "--project"])
+        .arg(&project)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["--executor", &format!("sh={}", support::sh_program())])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let ready = next_line(&mut stdout);
+    let socket = PathBuf::from(ready["ready"]["socket"].as_str().unwrap());
+    let mut host = Host {
+        child,
+        stdout,
+        socket,
+        stop_file: None,
+    };
+
+    assert_eq!(host.socket, expected);
+    assert!(expected.exists());
+    let cap = success(cli(&expected, CALLER, &["capability"], None));
+    assert_eq!(cap["value"]["socket"], expected.to_string_lossy().as_ref());
+
+    let (ok, report) = host.terminate();
+    assert!(ok, "{report}");
+    assert!(!expected.exists());
+    assert!(!canonical_state.join("host.endpoint.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_utf8_state_dir_relocates_socket_and_preserves_lock_recovery_and_cleanup() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let deep_root = base
+        .path()
+        .join("深层实验分析目录_单细胞测序结果验证_2026年12月")
+        .join("workspace_segment_alpha_beta_gamma_delta_epsilon")
+        .join("子项目工作区_连续性回归测试");
+    let project = deep_root.join("project");
+    let analysis = project.join("analysis");
+    let state = deep_root.join(".rho");
+    fs::create_dir_all(&analysis).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let canonical_state = fs::canonicalize(&state).unwrap();
+    let logical_socket = canonical_state.join("host.sock");
+    assert!(
+        logical_socket.as_os_str().as_bytes().len() > 140,
+        "expected >140 bytes, got {}",
+        logical_socket.as_os_str().as_bytes().len()
+    );
+
+    let spawn_deep_serve = |extra: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("serve")
+            .arg("--project")
+            .arg(&project)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--executor", &format!("sh={}", support::sh_program())])
+            .args(extra);
+        cmd
+    };
+    let start_deep_host = |extra: &[&str]| {
+        let mut child = spawn_deep_serve(extra)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let ready = next_line(&mut stdout);
+        let socket = PathBuf::from(
+            ready["ready"]["socket"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no readiness line: {ready}")),
+        );
+        Host {
+            child,
+            stdout,
+            socket,
+            stop_file: None,
+        }
+    };
+
+    // 1. Start Host on >140-byte UTF-8 state_dir: relocates cleanly to 0700 short runtime socket.
+    let mut host = start_deep_host(&[]);
+    let bound_socket = host.socket.clone();
+    assert!(
+        bound_socket.as_os_str().as_bytes().len() <= 103,
+        "relocated socket must stay well under macOS sun_path limit: {}",
+        bound_socket.display()
+    );
+    assert_ne!(bound_socket, logical_socket);
+    assert!(
+        !logical_socket.exists(),
+        "direct host.sock must not be created when relocated"
+    );
+    assert!(bound_socket.exists());
+    let parent_meta = fs::symlink_metadata(bound_socket.parent().unwrap()).unwrap();
+    assert!(parent_meta.file_type().is_dir());
+    assert_eq!(parent_meta.mode() & 0o777, 0o700);
+    let sock_meta = fs::symlink_metadata(&bound_socket).unwrap();
+    assert_eq!(sock_meta.mode() & 0o777, 0o600);
+    let endpoint_file = canonical_state.join("host.endpoint.json");
+    assert!(endpoint_file.exists());
+    assert_eq!(
+        fs::symlink_metadata(&endpoint_file).unwrap().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Client answers capability via bound short socket, logical >140B host.sock, AND --state-dir.
+    let cap_direct = success(cli(&bound_socket, CALLER, &["capability"], None));
+    assert_eq!(
+        cap_direct["value"]["socket"],
+        bound_socket.to_string_lossy().as_ref()
+    );
+    let cap_logical = success(cli(&logical_socket, CALLER, &["capability"], None));
+    assert_eq!(
+        cap_logical["value"]["socket"],
+        bound_socket.to_string_lossy().as_ref()
+    );
+    let cap_state_dir = success(reply(
+        Command::new(BIN)
+            .args(["capability", "--state-dir"])
+            .arg(&state)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap(),
+    ));
+    assert_eq!(
+        cap_state_dir["value"]["socket"],
+        bound_socket.to_string_lossy().as_ref()
+    );
+
+    // 3. Reject a concurrent second Host on the same deep state_dir via storage lock.
+    let second = spawn_deep_serve(&[]).output().unwrap();
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("in use by another Core"), "{stderr}");
+    assert!(
+        bound_socket.exists(),
+        "first host's short socket must stay untouched"
+    );
+    assert!(
+        endpoint_file.exists(),
+        "first host's endpoint metadata must stay untouched"
+    );
+
+    // 4. Execute a managed run through the logical >140B socket path.
+    let quick = success(cli(
+        &logical_socket,
+        CALLER,
+        &submit_args("deep-quick", "printf 'deep-ok\\n'"),
+        None,
+    ));
+    assert_eq!(quick["value"]["disposition"], "accepted");
+    let done = success(cli(
+        &logical_socket,
+        CALLER,
+        &["wait", "--id", "deep-quick", "--timeout", "20"],
+        None,
+    ));
+    assert_eq!(done["value"]["status"]["Finished"]["exit"]["Code"], 0);
+    let out = success(cli(
+        &logical_socket,
+        CALLER,
+        &["read", "--id", "deep-quick"],
+        None,
+    ));
+    assert_eq!(out["value"]["text"], "deep-ok\n");
+
+    // 5. Client disconnect + lookup under the same identity, plus deterministic fallback without metadata.
+    let held = success(cli(
+        &logical_socket,
+        CALLER,
+        &submit_args("deep-hold", HOLD),
+        None,
+    ));
+    let held_run_id = held["value"]["run"]["run_id"].clone();
+    eventually("deep dispatch", || {
+        dispatch::read(&analysis.join("dispatches.txt")).map_or(0, |lines| lines.len()) == 1
+    });
+    let mut waiting = client(
+        &logical_socket,
+        CALLER,
+        &["wait", "--id", "deep-hold", "--timeout", "60"],
+    )
+    .spawn()
+    .unwrap();
+    thread::sleep(Duration::from_millis(150));
+    // Simulate abrupt client disconnect while the run is active.
+    let _ = waiting.kill();
+    let _ = waiting.wait();
+
+    // Even if host.endpoint.json is temporarily removed, deterministic fallback still locates the Host.
+    let saved_meta = fs::read(&endpoint_file).unwrap();
+    fs::remove_file(&endpoint_file).unwrap();
+    let after_disconnect = success(cli(
+        &logical_socket,
+        CALLER,
+        &["lookup", "--id", "deep-hold"],
+        None,
+    ));
+    assert_eq!(after_disconnect["value"]["run_id"], held_run_id);
+    assert_eq!(after_disconnect["value"]["held"], true);
+    fs::write(&endpoint_file, saved_meta).unwrap();
+
+    // 6. Lost reply on Host SIGKILL -> exit 4 -> restart Host -> lookup recovers same identity without replay.
+    let waiting_for_kill = client(
+        &logical_socket,
+        CALLER,
+        &["wait", "--id", "deep-hold", "--timeout", "60"],
+    )
+    .spawn()
+    .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    host.kill();
+    let (lost_code, lost_reply) = reply(waiting_for_kill.wait_with_output().unwrap());
+    assert_eq!(
+        (lost_code, kind(&lost_reply)),
+        (4, "reply_unknown"),
+        "{lost_reply}"
+    );
+    assert!(
+        bound_socket.exists(),
+        "a killed host leaves its relocated socket"
+    );
+
+    let mut recovered = start_deep_host(&[]);
+    assert_eq!(recovered.socket, bound_socket);
+    let view = success(cli(
+        &logical_socket,
+        CALLER,
+        &["lookup", "--id", "deep-hold"],
+        None,
+    ));
+    assert_eq!(view["value"]["run_id"], held_run_id);
+    assert_eq!(view["value"]["held"], false);
+    assert_eq!(
+        view["value"]["status"]["Detached"]["present"], true,
+        "{view}"
+    );
+    let dup = success(cli(
+        &logical_socket,
+        CALLER,
+        &submit_args("deep-hold", HOLD),
+        None,
+    ));
+    assert_eq!(dup["value"]["disposition"], "existing");
+    assert_eq!(dup["value"]["run"]["run_id"], held_run_id);
+    assert_eq!(
+        dispatch::read(&analysis.join("dispatches.txt")).map_or(0, |lines| lines.len()),
+        1
+    );
+    fs::write(analysis.join("release"), "").unwrap();
+    let gone = success(cli(
+        &logical_socket,
+        CALLER,
+        &["wait", "--id", "deep-hold", "--timeout", "20"],
+        None,
+    ));
+    assert_eq!(
+        gone["value"]["status"]["Gone"]["group_released"], true,
+        "{gone}"
+    );
+
+    // 7. Clean shutdown removes both the relocated short socket and endpoint metadata.
+    let (ok, report) = recovered.terminate();
+    assert!(ok, "{report}");
+    assert!(
+        !bound_socket.exists(),
+        "short socket must be removed on clean shutdown"
+    );
+    assert!(
+        !endpoint_file.exists(),
+        "endpoint metadata must be removed on clean shutdown"
+    );
+    let (code, unavailable) = cli(&logical_socket, CALLER, &["capability"], None);
+    assert_eq!(
+        (code, kind(&unavailable)),
+        (3, "host_unavailable"),
+        "{unavailable}"
+    );
+}

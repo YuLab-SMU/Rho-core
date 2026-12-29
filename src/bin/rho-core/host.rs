@@ -147,12 +147,29 @@ fn serve(options: Options) -> Result<(), String> {
     // Before Core exists: a signal during startup stops the host once it is up.
     let signals = Signals::install()?;
     let core = Core::open(options.config).map_err(|e| e.to_string())?;
-    // This host now holds the state dir's lock: no live host uses this pipe name.
+    // This host now holds the state dir's lock: no live host uses this endpoint.
     let capability = core.capability();
+    #[cfg(unix)]
+    let socket = ipc::resolve_bind_socket(&capability.state_dir).map_err(|e| {
+        format!(
+            "cannot resolve socket path for `{}`: {e}",
+            capability.state_dir.display()
+        )
+    })?;
+    #[cfg(not(unix))]
     let socket = ipc::pipe_name(&capability.state_dir);
     let listener = listen(&socket)?;
     #[cfg(unix)]
     let bound = ipc::socket_identity(&socket).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let endpoint_meta =
+        match ipc::write_endpoint_metadata(&capability.state_dir, &socket, std::process::id()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                ipc::remove_socket_file(&socket, bound);
+                return Err(format!("cannot write endpoint metadata: {error}"));
+            }
+        };
     let host = Arc::new(Host {
         max_request_bytes: wire::max_request_bytes(&capability.limits),
         core,
@@ -161,6 +178,18 @@ fn serve(options: Options) -> Result<(), String> {
         connections: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
     });
+    let acceptor = Arc::clone(&host);
+    if let Err(error) = thread::Builder::new()
+        .name("accept".into())
+        .spawn(move || acceptor.accept(listener))
+    {
+        #[cfg(unix)]
+        {
+            ipc::remove_endpoint_metadata(&capability.state_dir, endpoint_meta);
+            ipc::remove_socket_file(&host.socket, bound);
+        }
+        return Err(format!("cannot start the accept thread: {error}"));
+    }
     print_line(&json!({"ready": {
         "socket": host.socket,
         "project_root": capability.project_root,
@@ -168,20 +197,18 @@ fn serve(options: Options) -> Result<(), String> {
         "pid": std::process::id(),
         "unreadable_records": host.core.unreadable_records().len(),
     }}));
-    let acceptor = Arc::clone(&host);
-    thread::Builder::new()
-        .name("accept".into())
-        .spawn(move || acceptor.accept(listener))
-        .map_err(|e| format!("cannot start the accept thread: {e}"))?;
 
     // A failed signal read stops the host as a signal would; it is reported.
     let signal = signals.wait().map_err(|e| e.to_string());
     host.stopping.store(true, Ordering::SeqCst);
     // The accept thread sees stopping and leaves. A named pipe vanishes with
-    // its server; a Unix socket file outlives its listener, so this host
-    // removes its own file before Core shuts down.
+    // its server; a Unix socket file and its endpoint metadata outlive the
+    // listener, so this host removes its own files before Core shuts down.
     #[cfg(unix)]
-    ipc::remove_socket_file(&host.socket, bound);
+    {
+        ipc::remove_endpoint_metadata(&capability.state_dir, endpoint_meta);
+        ipc::remove_socket_file(&host.socket, bound);
+    }
     let report = host.core.shutdown();
     let deadline = Instant::now() + REQUEST_GRACE;
     while host.connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {

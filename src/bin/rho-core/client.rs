@@ -3,14 +3,14 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::Args;
-use crate::ipc::IpcStream;
+use crate::ipc::{self, IpcStream};
 use crate::wire::{self, Greeting, Line, Request, WireStream};
 
 const EXIT_ERROR: u8 = 1;
@@ -24,8 +24,37 @@ const MAX_REPLY_BYTES: usize = 64 << 20;
 const MAX_CODE_READ_BYTES: u64 = 64 << 20;
 const DEFAULT_WAIT_SECS: f64 = 30.0;
 
+enum EndpointTarget {
+    Socket(PathBuf),
+    StateDir(PathBuf),
+}
+
+impl EndpointTarget {
+    fn display(&self) -> std::path::Display<'_> {
+        match self {
+            Self::Socket(path) | Self::StateDir(path) => path.display(),
+        }
+    }
+
+    fn resolve(&self) -> Vec<PathBuf> {
+        #[cfg(unix)]
+        match self {
+            Self::Socket(path) => ipc::resolve_socket_candidates(path),
+            Self::StateDir(dir) => ipc::resolve_state_dir_candidates(dir),
+        }
+        #[cfg(not(unix))]
+        match self {
+            Self::Socket(path) => vec![path.clone()],
+            Self::StateDir(dir) => {
+                let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                vec![ipc::pipe_name(&canonical)]
+            }
+        }
+    }
+}
+
 struct Invocation {
-    socket: PathBuf,
+    target: EndpointTarget,
     request: Request,
     reply_timeout: Duration,
 }
@@ -42,7 +71,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
     };
     let contract = matches!(invocation.request, Request::Capability { contract: true });
     match exchange(
-        &invocation.socket,
+        &invocation.target,
         &invocation.request,
         invocation.reply_timeout,
     ) {
@@ -95,7 +124,7 @@ fn parse(command: &str, mut args: Args) -> Result<Invocation, String> {
     if !known.contains(&command) {
         return Err(format!("unknown command `{command}`"));
     }
-    let (mut socket, mut caller, mut id) = (None, None, None);
+    let (mut socket, mut state_dir, mut caller, mut id) = (None, None, None, None);
     let (mut executor, mut workdir, mut code, mut code_file) = (None, None, None, None);
     let (mut timeout, mut stream, mut offset, mut max_bytes) =
         (DEFAULT_WAIT_SECS, WireStream::Stdout, 0, usize::MAX);
@@ -105,6 +134,7 @@ fn parse(command: &str, mut args: Args) -> Result<Invocation, String> {
     while let Some(flag) = args.next_flag()? {
         match (command, flag.as_str()) {
             (_, "--socket") => socket = Some(args.value(&flag)?),
+            (_, "--state-dir") => state_dir = Some(args.value(&flag)?),
             (_, "--caller") => caller = Some(args.value(&flag)?),
             (
                 "submit" | "wait" | "read" | "lookup" | "cancel" | "forget" | "activity-append"
@@ -145,9 +175,24 @@ fn parse(command: &str, mut args: Args) -> Result<Invocation, String> {
     if command != "submit" && !run_args.is_empty() {
         return Err(format!("{command} takes no arguments after --"));
     }
-    let socket = socket
-        .or_else(|| std::env::var("RHO_CORE_SOCKET").ok())
-        .ok_or("--socket PATH (or RHO_CORE_SOCKET) is required")?;
+    let target = match (socket, state_dir) {
+        (Some(_), Some(_)) => {
+            return Err("give either --socket PATH or --state-dir DIR, not both".into());
+        }
+        (Some(socket), None) => EndpointTarget::Socket(socket.into()),
+        (None, Some(state_dir)) => EndpointTarget::StateDir(state_dir.into()),
+        (None, None) => {
+            if let Ok(socket) = std::env::var("RHO_CORE_SOCKET") {
+                EndpointTarget::Socket(socket.into())
+            } else if let Ok(state_dir) = std::env::var("RHO_CORE_STATE_DIR") {
+                EndpointTarget::StateDir(state_dir.into())
+            } else {
+                return Err(
+                    "--socket PATH (or --state-dir DIR / RHO_CORE_SOCKET) is required".into(),
+                );
+            }
+        }
+    };
     let mut reply_timeout = REPLY_TIMEOUT;
     let request = if command == "capability" {
         Request::Capability { contract }
@@ -234,7 +279,7 @@ fn parse(command: &str, mut args: Args) -> Result<Invocation, String> {
         }
     };
     Ok(Invocation {
-        socket: socket.into(),
+        target,
         request,
         reply_timeout,
     })
@@ -272,7 +317,7 @@ fn failure(kind: &str, message: String) -> Value {
 /// One request and its reply. The error carries the exit status: whether the
 /// request certainly did nothing, or may have been carried out.
 fn exchange(
-    socket: &Path,
+    target: &EndpointTarget,
     request: &Request,
     reply_timeout: Duration,
 ) -> Result<Value, (u8, Value)> {
@@ -282,12 +327,32 @@ fn exchange(
             failure(kind, format!("{message}; nothing was sent")),
         )
     };
-    let mut stream = IpcStream::connect(socket).map_err(|e| {
-        not_delivered(
-            "host_unavailable",
-            format!("no host is listening at `{}` ({e})", socket.display()),
-        )
-    })?;
+    let candidates = target.resolve();
+    let mut stream = None;
+    let mut last_error: Option<(PathBuf, io::Error)> = None;
+    for candidate in &candidates {
+        match IpcStream::connect(candidate) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => {
+                last_error = Some((candidate.clone(), error));
+            }
+        }
+    }
+    let mut stream = match stream {
+        Some(stream) => stream,
+        None => {
+            let detail = match last_error {
+                Some((path, error)) => {
+                    format!("no host is listening at `{}` ({error})", path.display())
+                }
+                None => format!("no host is listening for `{}`", target.display()),
+            };
+            return Err(not_delivered("host_unavailable", detail));
+        }
+    };
     let _ = stream.set_read_timeout(Some(wire::IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(wire::IO_TIMEOUT));
     let mut reader = BufReader::new(&stream);
