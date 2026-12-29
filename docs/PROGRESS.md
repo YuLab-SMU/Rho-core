@@ -1,9 +1,11 @@
 # Rho Core 进度
 
-更新：2026-12-11，时区 `America/New_York`。阶段的含义见[工程方法](ENGINEERING.md#阶段)。
+更新：2026-12-29，时区 `America/New_York`。阶段的含义见[工程方法](ENGINEERING.md#阶段)。
 详细动作、时间与证据在各任务记录里，旧摘要由 Git 保留。
 
 ## 当前重点
+
+2026-12-29（-05:00）：完成 `WP-03` POSIX/macOS 短 Unix Socket 路径协同修复（`src/bin/rho-core/{ipc_unix.rs,host.rs,client.rs}`、`tests/host.rs`）。当规范化 `<state_dir>/host.sock` 超出平台 `sun_path` 字节上限（macOS 103 B / Linux 107 B）时，Host 在经 `O_NOFOLLOW` + `fstat` 校验归属当前 `euid` 的 `0700` 私有短运行时目录下按 `state_dir` SHA-256 前缀绑定 `h-<32hex>.sock`，在 `state_dir` 内原子写入 `0600` `host.endpoint.json`（含 `dev/ino` 身份清理守卫）并在 `ready`/`capability` 中返回实际绑定路径；短路径保持直连 `<state_dir>/host.sock` 零回归兼容，客户端支持 `--state-dir` 与确定性短路径回退解析而不改变退出码 3/4 语义。串行执行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（88/88 通过，含 `>140 B` 中文目录全生命周期与 `SIGKILL` 断线 `lookup` 不重跑回归）及 `cargo run --locked --example managed_run` 全部通过。
 
 2026-12-11（-05:00）：修复 Windows 命名管道宿主在 `ready` 输出后、`accept` 200 ms 空闲轮询切换与连续
 客户端连接时的 `ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_CONNECTED`（原误写为 `536`）竞态：`bind` 在打印
